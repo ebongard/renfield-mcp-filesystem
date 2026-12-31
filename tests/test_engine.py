@@ -468,3 +468,68 @@ async def test_share_unreachable_at_boot_is_tried_again():
     await _engine(prov, FakePusher(_INGESTED), on_failed=on_failed).run()
     assert prov.moved == [("a.pdf", "processed")]
     assert told == [("r", "", "start_failed: no route to host")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moves", [0, 1])
+async def test_content_saved_during_the_push_is_pushed_too(moves):
+    """Whether or not the move works at once: v2 must not go to processed/ unseen."""
+    prov = BusyProvider({"a.pdf": b"v1"}, moves=moves)
+
+    def save_over(_kwargs):
+        prov.files["a.pdf"] = b"version 2"
+        return _INGESTED
+
+    push = FakePusher(save_over)
+    await _engine(prov, push, backend_retry_max=50)._dispatch("a.pdf")
+    await _until(lambda: prov.moved)
+    assert [c["file_bytes"] for c in push.calls] == [b"v1", b"version 2"]
+
+
+@pytest.mark.asyncio
+async def test_a_file_given_up_on_waits_once_however_often_it_is_seen():
+    prov = BusyProvider({"a.pdf": b"x"}, reads=10**9)
+    eng = _engine(prov, FakePusher(_INGESTED), backend_retry_max=1)
+    for _ in range(10):
+        await eng._dispatch("a.pdf")
+    await _until(lambda: len(eng._retry_tasks) == 1)
+    prov.reads = 0
+    await eng._dispatch("a.pdf")  # done meanwhile: nothing left to wait for
+    await _until(lambda: not eng._retry_tasks)
+    assert prov.moved == [("a.pdf", "processed")]
+
+
+@pytest.mark.asyncio
+async def test_a_move_refused_for_good_is_reported_and_not_pushed_again():
+    prov, push, told = FakeProvider({"a.pdf": b"x"}), FakePusher(_INGESTED), []
+
+    async def refuse(_relpath, _subdir):
+        raise PermissionError("denied")
+
+    async def on_failed(*args):
+        told.append(args)
+
+    prov.move_to_subdir = refuse
+    eng = _engine(prov, push, on_failed=on_failed, stranded_retry=0.005)
+    await eng._dispatch("a.pdf")
+    await _until(lambda: told)
+    await asyncio.sleep(0.05)  # several long waits
+    await eng.stop()
+    assert len(push.calls) == 1
+    assert told == [("r", "a.pdf", "retry_exhausted: processing_error")]
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_cannot_be_looked_at_is_not_gone():
+    prov, look = FakeProvider({"a.pdf": b"x"}), []
+    stat = prov.stat
+
+    async def fails_twice(relpath):
+        look.append(1)
+        if len(look) <= 2:
+            raise OSError("server busy")
+        return await stat(relpath)
+
+    prov.stat = fails_twice
+    await _engine(prov, FakePusher(_INGESTED), max_retries=5)._dispatch("a.pdf")
+    await _until(lambda: prov.moved)

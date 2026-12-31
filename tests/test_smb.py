@@ -9,7 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 from smbprotocol.change_notify import FileAction
-from smbprotocol.exceptions import SMBOSError
+from smbprotocol.exceptions import SMBOSError, SMBResponseException
+from smbprotocol.header import SMB2HeaderResponse
 
 from renfield_mcp_filesystem.config import SmbRoot
 from renfield_mcp_filesystem.providers.base import FileBusy, FileInfo
@@ -244,10 +245,100 @@ async def test_backoff_grows_until_the_watch_really_works(smb, monkeypatch):
 
     monkeypatch.setattr("renfield_mcp_filesystem.providers.smb.reconnect_delay", delay)
     down = OSError("unreachable")
-    await _watch(smb, monkeypatch, [], [down, down, []])
+    await _watch(smb, monkeypatch, [[_change("a.pdf")]], [down, down, []])
     task = asyncio.create_task(smb._watch_with_reconnect())
     async with asyncio.timeout(2):
         while len(asked) < 3:
             await asyncio.sleep(0.002)
     task.cancel()
     assert asked[:3] == [0, 1, 0]
+
+
+@pytest.mark.asyncio
+async def test_a_watch_that_is_accepted_and_then_refused_backs_off_and_tells_once(smb, monkeypatch):
+    asked, told = [], []
+
+    async def on_disconnect(*args):
+        told.append(args)
+
+    monkeypatch.setattr(
+        "renfield_mcp_filesystem.providers.smb.reconnect_delay",
+        lambda attempt, *_: asked.append(attempt) or 0,
+    )
+    await _watch(smb, monkeypatch, [], [[]])  # every wait() raises at once
+    smb.set_disconnect_hook(on_disconnect)
+    task = asyncio.create_task(smb._watch_with_reconnect())
+    async with asyncio.timeout(2):
+        while len(asked) < 5:
+            await asyncio.sleep(0.002)
+    task.cancel()
+    assert asked[:5] == [0, 1, 2, 3, 4]
+    assert len(told) == 1
+
+
+@pytest.mark.asyncio
+async def test_each_new_try_closes_the_connection_of_the_last(smb, monkeypatch):
+    opened, closed = [], []
+
+    def open_dir():
+        n = len(opened)
+        opened.append(n)
+        connection = SimpleNamespace(disconnect=lambda _close: closed.append(n))
+        return SimpleNamespace(connection=connection)
+
+    monkeypatch.setattr("renfield_mcp_filesystem.providers.smb.reconnect_delay", lambda *_: 0)
+    await _watch(smb, monkeypatch, [], [OSError("listing refused")])
+    monkeypatch.setattr(smb, "_open_inbox_dir", open_dir)
+    task = asyncio.create_task(smb._watch_with_reconnect())
+    async with asyncio.timeout(2):
+        while len(opened) < 5:
+            await asyncio.sleep(0.002)
+    task.cancel()
+    assert closed[:4] == [0, 1, 2, 3]
+
+
+def test_a_failed_open_leaves_no_connection(smb, monkeypatch):
+    closed = []
+
+    class Connection:
+        def __init__(self, *_args):
+            pass
+
+        def connect(self):
+            raise OSError("refused")
+
+        def disconnect(self, close):
+            closed.append(close)
+
+    monkeypatch.setattr("smbprotocol.connection.Connection", Connection)
+    with pytest.raises(OSError, match="refused"):
+        smb._open_inbox_dir()
+    assert closed == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_part_locked_while_reading_is_busy(smb, monkeypatch):
+    header = SMB2HeaderResponse()
+    header["status"] = 0xC0000054
+
+    class Locked(io.BytesIO):
+        def read(self, *_args):
+            raise SMBResponseException(header)
+
+    monkeypatch.setattr("smbclient.open_file", lambda *_a, **_k: Locked())
+    with pytest.raises(FileBusy):
+        await smb.read_bytes("a.pdf")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, gone", [(0xC0000034, True), (0xC000000F, True), (0xC00000B5, False)])
+async def test_only_a_missing_file_is_gone(smb, monkeypatch, status, gone):
+    def refuse(*_args, **_kwargs):
+        raise SMBOSError(status, "a.pdf")
+
+    monkeypatch.setattr("smbclient.stat", refuse)
+    if gone:
+        assert await smb.stat("a.pdf") is None
+    else:
+        with pytest.raises(OSError):
+            await smb.stat("a.pdf")
