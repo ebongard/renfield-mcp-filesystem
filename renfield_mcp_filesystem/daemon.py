@@ -115,6 +115,7 @@ class DaemonManager:
             backend_retry_max=self._config.backend_retry_max_attempts,
             empty_retry_max=self._config.empty_retry_max_attempts,
             retry_max_delay=self._config.retry_max_delay_seconds,
+            stranded_retry=self._config.stranded_retry_seconds,
         )
         self._roots[root.name] = root
         self._providers[root.name] = provider

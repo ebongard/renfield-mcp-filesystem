@@ -129,6 +129,9 @@ class Config(BaseModel):
     # terminal-rejecting it to failed/; only a file that stays 0 bytes across
     # this whole budget is treated as genuinely empty.
     empty_retry_max_attempts: int = Field(default=8, ge=1)
+    # A file every budget gave up on is tried again after this pause, for as long
+    # as it lies in the inbox. The operator is told the first time only.
+    stranded_retry_seconds: float = Field(default=3600.0, gt=0)
 
     @property
     def max_file_size_bytes(self) -> int:
@@ -185,6 +188,9 @@ def load_config() -> Config:
         ),
         empty_retry_max_attempts=int(
             os.environ.get("FILES_EMPTY_RETRY_MAX_ATTEMPTS", "8")
+        ),
+        stranded_retry_seconds=float(
+            os.environ.get("FILES_STRANDED_RETRY_SECONDS", "3600")
         ),
         roots_path=roots_path,
         roots=roots,

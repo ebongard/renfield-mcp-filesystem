@@ -6,7 +6,12 @@ import pytest
 from renfield_mcp_filesystem.config import Config, LocalRoot
 from renfield_mcp_filesystem.contract import MoveAction
 from renfield_mcp_filesystem.engine import IngestEngine
-from renfield_mcp_filesystem.providers.base import FileInfo, FolderProvider, SettledFile
+from renfield_mcp_filesystem.providers.base import (
+    FileBusy,
+    FileInfo,
+    FolderProvider,
+    SettledFile,
+)
 from renfield_mcp_filesystem.pusher import PushOutcome
 
 
@@ -71,7 +76,7 @@ def _cfg(max_mb=50):
 
 
 def _engine(provider, pusher, *, on_failed=None, on_fatal=None, max_retries=3,
-            retry_base=0.001, backend_retry_max=None, empty_retry_max=None):
+            retry_base=0.001, backend_retry_max=None, empty_retry_max=None, stranded_retry=3600.0):
     # In tests the differentiated budgets default to max_retries (so a single
     # small cap keeps the async retry loops short) unless a test overrides them.
     return IngestEngine(
@@ -80,7 +85,7 @@ def _engine(provider, pusher, *, on_failed=None, on_fatal=None, max_retries=3,
         max_retries=max_retries, retry_base_seconds=retry_base,
         backend_retry_max=max_retries if backend_retry_max is None else backend_retry_max,
         empty_retry_max=max_retries if empty_retry_max is None else empty_retry_max,
-        retry_max_delay=0.001,
+        retry_max_delay=0.001, stranded_retry=stranded_retry,
     )
 
 
@@ -353,3 +358,178 @@ async def test_push_semaphore_bounds_concurrency():
     await asyncio.gather(eng._dispatch("a.pdf"), eng._dispatch("b.pdf"))
     assert peak == 1  # semaphore of 1 serialized the two pushes
     assert len(SlowPusher.calls) == 2
+
+
+# -- files another program holds, and files given up on --
+
+
+class BusyProvider(FakeProvider):
+    """Refuses the first ``reads`` reads and ``moves`` moves as in use."""
+
+    def __init__(self, files, *, reads=0, moves=0, **kw):
+        super().__init__(files, **kw)
+        self.reads, self.moves = reads, moves
+
+    async def read_bytes(self, relpath):
+        if self.reads > 0:
+            self.reads -= 1
+            raise FileBusy("in use")
+        return await super().read_bytes(relpath)
+
+    async def move_to_subdir(self, relpath, subdir):
+        if self.moves > 0:
+            self.moves -= 1
+            raise FileBusy("in use")
+        return await super().move_to_subdir(relpath, subdir)
+
+
+_INGESTED = PushOutcome(move=MoveAction.PROCESSED, status="ingested", document_id=5)
+
+
+async def _until(condition, timeout=2.0):
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.002)
+
+
+@pytest.mark.asyncio
+async def test_busy_file_outlasts_the_small_error_budget():
+    prov, push, told = BusyProvider({"a.pdf": b"%PDF"}, reads=10), FakePusher(_INGESTED), []
+
+    async def on_failed(*args):
+        told.append(args)
+
+    eng = _engine(prov, push, on_failed=on_failed, max_retries=3, backend_retry_max=50)
+    await eng._dispatch("a.pdf")
+    await _until(lambda: prov.moved)
+    assert prov.moved == [("a.pdf", "processed")]
+    assert len(push.calls) == 1 and told == []
+
+
+@pytest.mark.asyncio
+async def test_unmovable_file_is_not_pushed_again():
+    prov, push = BusyProvider({"a.pdf": b"%PDF"}, moves=4), FakePusher(_INGESTED)
+    eng = _engine(prov, push, backend_retry_max=50)
+    await eng._dispatch("a.pdf")
+    await _until(lambda: prov.moved)
+    assert len(push.calls) == 1
+    assert not eng._inflight and not eng._unmoved and not eng._retry_state
+
+
+@pytest.mark.asyncio
+async def test_unmovable_file_with_new_content_is_pushed_again():
+    prov, push = BusyProvider({"a.pdf": b"%PDF"}, moves=1), FakePusher(_INGESTED)
+    eng = _engine(prov, push, backend_retry_max=50, retry_base=0.02)
+    eng._retry_max_delay = 0.02
+    await eng._dispatch("a.pdf")
+    prov.files["a.pdf"] = b"%PDF changed"
+    await _until(lambda: prov.moved)
+    assert [c["file_bytes"] for c in push.calls] == [b"%PDF", b"%PDF changed"]
+
+
+@pytest.mark.asyncio
+async def test_given_up_file_is_tried_again_and_reported_once():
+    prov, push, told = BusyProvider({"a.pdf": b"%PDF"}, reads=8), FakePusher(_INGESTED), []
+
+    async def on_failed(*args):
+        told.append(args)
+
+    eng = _engine(prov, push, on_failed=on_failed, backend_retry_max=3, stranded_retry=0.005)
+    await eng._dispatch("a.pdf")
+    await _until(lambda: prov.moved)
+    assert told == [("r", "a.pdf", "retry_exhausted: busy")]
+    assert not eng._stranded
+
+
+@pytest.mark.asyncio
+async def test_stop_ends_the_long_wait():
+    prov = BusyProvider({"a.pdf": b"%PDF"}, reads=99)
+    eng = _engine(prov, FakePusher(_INGESTED), backend_retry_max=1)
+    await eng._dispatch("a.pdf")
+    assert len(eng._retry_tasks) == 1
+    await eng.stop()
+    await _until(lambda: not eng._retry_tasks)
+    assert prov.moved == []
+
+
+@pytest.mark.asyncio
+async def test_share_unreachable_at_boot_is_tried_again():
+    prov, told, left = FakeProvider({"a.pdf": b"%PDF"}, existing=["a.pdf"]), [], [1, 1]
+
+    async def start():
+        if left:
+            left.pop()
+            raise OSError("no route to host")
+
+    async def on_failed(*args):
+        told.append(args)
+
+    prov.start = start
+    await _engine(prov, FakePusher(_INGESTED), on_failed=on_failed).run()
+    assert prov.moved == [("a.pdf", "processed")]
+    assert told == [("r", "", "start_failed: no route to host")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moves", [0, 1])
+async def test_content_saved_during_the_push_is_pushed_too(moves):
+    """Whether or not the move works at once: v2 must not go to processed/ unseen."""
+    prov = BusyProvider({"a.pdf": b"v1"}, moves=moves)
+
+    def save_over(_kwargs):
+        prov.files["a.pdf"] = b"version 2"
+        return _INGESTED
+
+    push = FakePusher(save_over)
+    await _engine(prov, push, backend_retry_max=50)._dispatch("a.pdf")
+    await _until(lambda: prov.moved)
+    assert [c["file_bytes"] for c in push.calls] == [b"v1", b"version 2"]
+
+
+@pytest.mark.asyncio
+async def test_a_file_given_up_on_waits_once_however_often_it_is_seen():
+    prov = BusyProvider({"a.pdf": b"x"}, reads=10**9)
+    eng = _engine(prov, FakePusher(_INGESTED), backend_retry_max=1)
+    for _ in range(10):
+        await eng._dispatch("a.pdf")
+    await _until(lambda: len(eng._retry_tasks) == 1)
+    prov.reads = 0
+    await eng._dispatch("a.pdf")  # done meanwhile: nothing left to wait for
+    await _until(lambda: not eng._retry_tasks)
+    assert prov.moved == [("a.pdf", "processed")]
+
+
+@pytest.mark.asyncio
+async def test_a_move_refused_for_good_is_reported_and_not_pushed_again():
+    prov, push, told = FakeProvider({"a.pdf": b"x"}), FakePusher(_INGESTED), []
+
+    async def refuse(_relpath, _subdir):
+        raise PermissionError("denied")
+
+    async def on_failed(*args):
+        told.append(args)
+
+    prov.move_to_subdir = refuse
+    eng = _engine(prov, push, on_failed=on_failed, stranded_retry=0.005)
+    await eng._dispatch("a.pdf")
+    await _until(lambda: told)
+    await asyncio.sleep(0.05)  # several long waits
+    await eng.stop()
+    assert len(push.calls) == 1
+    assert told == [("r", "a.pdf", "retry_exhausted: processing_error")]
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_cannot_be_looked_at_is_not_gone():
+    prov, look = FakeProvider({"a.pdf": b"x"}), []
+    stat = prov.stat
+
+    async def fails_twice(relpath):
+        look.append(1)
+        if len(look) <= 2:
+            raise OSError("server busy")
+        return await stat(relpath)
+
+    prov.stat = fails_twice
+    await _engine(prov, FakePusher(_INGESTED), max_retries=5)._dispatch("a.pdf")
+    await _until(lambda: prov.moved)

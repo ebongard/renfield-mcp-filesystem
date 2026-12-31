@@ -16,7 +16,8 @@ roots config — no redeploy, no static volume.
   `CLOSE_WRITE` = the settle signal); SMB roots use SMB2 `CHANGE_NOTIFY` + an
   event-debounce timer. No periodic filesystem scan. (One exception: a single
   enumeration at startup catches files that already existed before the watch
-  began — a one-shot catch-up, not a poll.)
+  began — a one-shot catch-up, not a poll. SMB roots look once more after a
+  known gap: a lost connection, or more changes than the server could report.)
 - **Create-only.** Acts on settled new files; ignores in-place rewrites of files
   it has already handled.
 - **The backend's 4-state response drives the move.** `ingested|duplicate` →
@@ -99,6 +100,14 @@ ingested/duplicate → `processed`, rejected → `failed`, retry → left in pla
   on connect.
 - **local** — *nested* inside the watched `path` (`<path>/processed`,
   `<path>/failed`), since a local root is self-contained.
+
+**Files another program has open.** An SMB file is read shared with other
+readers, so a preview or a virus scanner does not get in the way; a file that is
+still being written refuses and is waited for. If a file cannot be moved yet, only
+the move is tried again, not the upload. When every attempt is used up the operator
+is told once, and the file is tried again every `FILES_STRANDED_RETRY_SECONDS`
+(default 3600) for as long as it lies in the inbox. A share that is unreachable at
+startup is tried again too.
 
 ## Dry-run (preflight)
 
