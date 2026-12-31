@@ -18,10 +18,12 @@ import fnmatch
 import logging
 import ntpath
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager
 
 from ..config import SmbRoot
 from .base import (
+    FileBusy,
     FileInfo,
     FolderProvider,
     SettledFile,
@@ -36,6 +38,21 @@ logger = logging.getLogger("renfield-mcp-filesystem.smb")
 def reconnect_delay(attempt: int, base: float = 2.0, cap: float = 60.0) -> float:
     """Exponential backoff for SMB reconnect attempts, capped."""
     return min(base * (2 ** attempt), cap)
+
+
+#: STATUS_SHARING_VIOLATION, STATUS_FILE_LOCK_CONFLICT
+_BUSY = {0xC0000043, 0xC0000054}
+
+
+@contextmanager
+def busy_as_such() -> Iterator[None]:
+    """Turn the server's "in use by another program" into ``FileBusy``."""
+    try:
+        yield
+    except OSError as exc:
+        if getattr(exc, "ntstatus", None) in _BUSY:
+            raise FileBusy(str(exc)) from exc
+        raise
 
 
 def classify_action(action: int) -> str:
@@ -107,6 +124,10 @@ class SmbProvider(FolderProvider):
         self._reconnect_cap = 60.0
         self._excluded = {root.processed_subdir, root.failed_subdir}
         self._creds = None
+        self._watching = False
+        #: Events may have been lost; the inbox is read once as soon as we watch.
+        #: True at first: the engine's startup listing may run before the watch.
+        self._rescan_due = True
 
     @property
     def last_error(self) -> str | None:
@@ -187,6 +208,7 @@ class SmbProvider(FolderProvider):
         with exponential backoff (the #1 real-world SMB/NFS failure)."""
         attempt = 0
         while True:
+            self._watching = False
             try:
                 await self._notify_loop_once()  # runs until an error/disconnect
             except asyncio.CancelledError:
@@ -200,6 +222,9 @@ class SmbProvider(FolderProvider):
                         await self._disconnect_hook(self.root_name, str(exc))
                     except Exception:  # noqa: BLE001
                         pass
+                self._rescan_due = True  # what arrives until we watch again is unseen
+                if self._watching:
+                    attempt = 0  # it had worked: a new outage, not the old one
                 delay = reconnect_delay(attempt, self._reconnect_base, self._reconnect_cap)
                 attempt += 1
                 await asyncio.sleep(delay)
@@ -220,11 +245,27 @@ class SmbProvider(FolderProvider):
         while True:
             watcher = FileSystemWatcher(self._dir_open)
             watcher.start(flags)
+            if self._rescan_due:
+                # AFTER the watch began, so nothing can fall between the two.
+                await self._rescan()
+                self._rescan_due = False
+            self._watching = True
             # wait() blocks until the server reports a change — event-driven.
             # ``result`` is a PROPERTY (the list of changes), not a method.
             await asyncio.to_thread(watcher.wait)
-            for change in watcher.result or []:
+            changes = watcher.result or []
+            for change in changes:
                 self._handle_change(change)
+            # Woken without a change: the server had more than its buffer holds
+            # and dropped them all (STATUS_NOTIFY_ENUM_DIR). Look for ourselves.
+            self._rescan_due = not changes
+
+    async def _rescan(self) -> None:
+        """One look at the inbox after events were lost. Not a poll: it answers a
+        known gap. Each file goes through the settle timer like a changed one."""
+        for info in await self.list_files():
+            if self._debouncer is not None and not info.relpath.startswith("."):
+                self._debouncer.on_change(info.relpath)
 
     def _handle_change(self, change) -> None:
         # change.file_name is relative to the watched dir (the inbox).
@@ -320,7 +361,12 @@ class SmbProvider(FolderProvider):
         import smbclient
 
         def _read() -> bytes:
-            with smbclient.open_file(self._child_unc(relpath), mode="rb", **self._ck()) as fh:
+            # Shared with other READERS (a preview, a virus scanner, the Finder):
+            # the default is an exclusive open, which any of them makes fail. Not
+            # shared with writers, so a half-written file still refuses.
+            with busy_as_such(), smbclient.open_file(
+                self._child_unc(relpath), mode="rb", share_access="r", **self._ck()
+            ) as fh:
                 return fh.read()
 
         return await asyncio.to_thread(_read)
@@ -348,7 +394,8 @@ class SmbProvider(FolderProvider):
                 dest_name = f"{stem}_{i}{dot}{ext}" if dot else f"{name}_{i}"
                 i += 1
             # src is in the inbox; dest is the share-root processed/failed dir.
-            smbclient.rename(self._child_unc(relpath), self._root_unc(dest_rel), **self._ck())
+            with busy_as_such():
+                smbclient.rename(self._child_unc(relpath), self._root_unc(dest_rel), **self._ck())
             return dest_rel
 
         return await asyncio.to_thread(_move)

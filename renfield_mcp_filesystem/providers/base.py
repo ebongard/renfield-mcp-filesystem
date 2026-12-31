@@ -126,6 +126,11 @@ class SettledFile:
     relpath: str
 
 
+class FileBusy(OSError):
+    """Another program has the file open in a way that keeps us out. Says nothing
+    about the file itself: it is tried again until it is free."""
+
+
 class FolderProvider(abc.ABC):
     """Access boundary to one watch root. Holds the credentials/clients the
     backend must not have."""

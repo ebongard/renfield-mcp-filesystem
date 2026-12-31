@@ -4,11 +4,15 @@ connection + CHANGE_NOTIFY loop + file I/O are exercised by the .159 E2E.
 """
 
 import asyncio
+import io
+from types import SimpleNamespace
 
 import pytest
 from smbprotocol.change_notify import FileAction
+from smbprotocol.exceptions import SMBOSError
 
 from renfield_mcp_filesystem.config import SmbRoot
+from renfield_mcp_filesystem.providers.base import FileBusy, FileInfo
 from renfield_mcp_filesystem.providers.smb import (
     SettleDebouncer,
     SmbProvider,
@@ -121,3 +125,129 @@ def test_smb_last_error_default():
     p = SmbProvider(SmbRoot(name="r", server="nas", share="S",
                             username_env="U", password_env="P"))
     assert p.last_error is None and p.connected is False
+
+
+# -- files in use, and events that were lost --
+
+
+@pytest.fixture
+def smb(monkeypatch):
+    monkeypatch.setenv("U", "u")
+    monkeypatch.setenv("P", "p")
+    provider = _smb_provider()
+    provider._reconnect_base = 0.001
+    return provider
+
+
+@pytest.mark.asyncio
+async def test_read_is_shared_with_other_readers(smb, monkeypatch):
+    asked = {}
+
+    def open_file(path, **kwargs):
+        asked.update(kwargs)
+        return io.BytesIO(b"%PDF")
+
+    monkeypatch.setattr("smbclient.open_file", open_file)
+    assert await smb.read_bytes("a.pdf") == b"%PDF"
+    assert asked["share_access"] == "r"  # readers yes, writers no
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, busy", [(0xC0000043, True), (0xC0000054, True), (0xC0000022, False)])
+async def test_only_a_file_in_use_counts_as_busy(smb, monkeypatch, status, busy):
+    def refuse(*_args, **_kwargs):
+        raise SMBOSError(status, "a.pdf")
+
+    def missing(*_args, **_kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr("smbclient.open_file", refuse)
+    monkeypatch.setattr("smbclient.rename", refuse)
+    monkeypatch.setattr("smbclient.stat", missing)
+    for call in (smb.read_bytes("a.pdf"), smb.move_to_subdir("a.pdf", "processed")):
+        with pytest.raises(OSError) as raised:
+            await call
+        assert isinstance(raised.value, FileBusy) is busy
+
+
+class _Watcher:
+    """Answers each wait() with the next step: a list of changes or an error."""
+
+    steps: list = []
+
+    def __init__(self, _open):
+        self.result = None
+
+    def start(self, _flags):
+        pass
+
+    def wait(self):
+        step = self.steps.pop(0) if self.steps else ConnectionError("end")
+        if isinstance(step, Exception):
+            raise step
+        self.result = step
+
+
+async def _watch(smb, monkeypatch, steps, listed):
+    """Run the loop over ``steps``; what the settle timer was told, per listing."""
+    seen, lists = [], []
+
+    async def list_files(pattern=None):
+        lists.append(1)
+        answer = listed[min(len(lists), len(listed)) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return [FileInfo(name, 1, 0.0) for name in answer]
+
+    monkeypatch.setattr("smbprotocol.change_notify.FileSystemWatcher", _Watcher)
+    _Watcher.steps = list(steps)
+    monkeypatch.setattr(smb, "_open_inbox_dir", lambda: None)
+    monkeypatch.setattr(smb, "list_files", list_files)
+    smb._debouncer = SettleDebouncer(60, lambda _name: None)
+    monkeypatch.setattr(smb._debouncer, "on_change", seen.append)
+    return seen, lists
+
+
+def _change(name):
+    return SimpleNamespace(file_name=name, action=FileAction.FILE_ACTION_ADDED)
+
+
+@pytest.mark.asyncio
+async def test_looks_once_when_the_watch_begins_and_after_an_overflow(smb, monkeypatch):
+    steps = [[_change("b.pdf")], [], [_change("d.pdf")]]
+    seen, lists = await _watch(smb, monkeypatch, steps, [["a.pdf", ".hidden"], ["c.pdf"]])
+    with pytest.raises(ConnectionError):
+        await smb._notify_loop_once()
+    assert seen == ["a.pdf", "b.pdf", "c.pdf", "d.pdf"]
+    assert len(lists) == 2  # no listing for ordinary events
+
+
+@pytest.mark.asyncio
+async def test_looks_again_after_a_lost_connection(smb, monkeypatch):
+    steps = [[_change("a.pdf")], ConnectionError("gone"), [_change("c.pdf")]]
+    seen, _ = await _watch(smb, monkeypatch, steps, [[], ["b.pdf"], []])
+    task = asyncio.create_task(smb._watch_with_reconnect())
+    async with asyncio.timeout(2):
+        while "c.pdf" not in seen:
+            await asyncio.sleep(0.002)
+    task.cancel()
+    assert seen == ["a.pdf", "b.pdf", "c.pdf"]
+
+
+@pytest.mark.asyncio
+async def test_backoff_grows_until_the_watch_really_works(smb, monkeypatch):
+    asked = []
+
+    def delay(attempt, _base, _cap):
+        asked.append(attempt)
+        return 0
+
+    monkeypatch.setattr("renfield_mcp_filesystem.providers.smb.reconnect_delay", delay)
+    down = OSError("unreachable")
+    await _watch(smb, monkeypatch, [], [down, down, []])
+    task = asyncio.create_task(smb._watch_with_reconnect())
+    async with asyncio.timeout(2):
+        while len(asked) < 3:
+            await asyncio.sleep(0.002)
+    task.cancel()
+    assert asked[:3] == [0, 1, 0]

@@ -15,7 +15,10 @@ Detection is event-driven (NEVER a poll loop). Two non-poll complements:
      gets a LARGE budget so the backlog doesn't strand it; a local processing
      error is capped tight; a 0-byte ``empty`` read (mid-copy on CLOSE_WRITE-less
      SMB) gets a short wait then fails only if it never gains bytes. After the
-     backend/error cap we give up and leave it (the next reconcile re-tries).
+     backend/error cap the operator is told ONCE and the file is tried again at a
+     long interval (``stranded_retry``): nothing stays behind until a restart.
+     A file another program holds (``FileBusy``) has the large budget too, and one
+     that is already ingested and only cannot be moved is not pushed again.
 
 Local size + extension gating happens HERE, before any push (security: never
 upload an oversized / disallowed file — the backend would reject it anyway).
@@ -33,7 +36,7 @@ from collections.abc import Awaitable, Callable
 from .config import Config, Root
 from .contract import MoveAction
 from .gate import classify
-from .providers.base import FolderProvider
+from .providers.base import FileBusy, FolderProvider
 from .pusher import PushOutcome, RenfieldPusher
 
 logger = logging.getLogger("renfield-mcp-filesystem.engine")
@@ -59,6 +62,7 @@ class IngestEngine:
         backend_retry_max: int = 480,
         empty_retry_max: int = 8,
         retry_max_delay: float = 60.0,
+        stranded_retry: float = 3600.0,
         push_semaphore: asyncio.Semaphore | None = None,
     ):
         self._config = config
@@ -76,6 +80,11 @@ class IngestEngine:
         self._backend_retry_max = backend_retry_max
         self._empty_retry_max = empty_retry_max
         self._retry_max_delay = retry_max_delay
+        self._stranded_retry = stranded_retry
+        # Given up on once already: the operator was told, do not tell again.
+        self._stranded: set[str] = set()
+        # Finished but not movable yet: relpath -> (action, reason, size, mtime).
+        self._unmoved: dict[str, tuple[MoveAction, str, int, float]] = {}
         # Shared across all roots + retries (built by the daemon) so a burst can
         # never fan out into a flood of simultaneous pushes. A no-op unbounded
         # fallback keeps the engine usable standalone (tests).
@@ -90,13 +99,29 @@ class IngestEngine:
         self._stopped = asyncio.Event()
 
     async def run(self) -> None:
-        await self._provider.start()
+        await self._start_provider()
         logger.info("root %s: started; reconciling existing files", self._root.name)
         await self._reconcile_existing()
         async for event in self._provider.watch():
             if self._stopped.is_set():
                 break
             await self._dispatch(event.relpath)
+
+    async def _start_provider(self) -> None:
+        """A share that is unreachable at boot must not end the root for good."""
+        attempt = 0
+        while True:
+            try:
+                return await self._provider.start()
+            except Exception as exc:  # noqa: BLE001 - whatever it is, try again
+                delay = min(self._retry_max_delay, self._retry_base * (2 ** min(attempt, 16)))
+                logger.error(
+                    "root %s: cannot start (%s); next try in %.0fs", self._root.name, exc, delay
+                )
+                if attempt == 0 and self._on_failed is not None:
+                    await self._on_failed(self._root.name, "", f"start_failed: {exc}")
+                attempt += 1
+                await asyncio.sleep(delay)
 
     async def stop(self) -> None:
         self._stopped.set()
@@ -150,6 +175,10 @@ class IngestEngine:
             if info is None:
                 self._release(relpath)  # already moved / vanished
                 return
+            done = self._unmoved.pop(relpath, None)
+            if done is not None and done[2:] == (info.size, info.mtime):
+                await self._move(relpath, done[0], done[1])
+                return
             ok, reason = classify(self._config, relpath, info.size)
             if not ok:
                 if reason == "empty":
@@ -179,6 +208,13 @@ class IngestEngine:
                     mime=mime,
                 )
             await self._apply_outcome(relpath, outcome)
+        except FileBusy as exc:
+            if self._retry_state.get(relpath, ("", 0))[0] != "busy":
+                logger.warning(
+                    "root %s: %s is in use by another program; waiting for it (%s)",
+                    self._root.name, relpath, exc,
+                )
+            await self._schedule_retry(relpath, "busy")
         except Exception as exc:  # noqa: BLE001 - never drop a file on a bug
             logger.exception("root %s: error processing %s: %s", self._root.name, relpath, exc)
             await self._schedule_retry(relpath, "processing_error")
@@ -203,6 +239,8 @@ class IngestEngine:
         outcome or vanished). Keeps _inflight and _retry_state from leaking."""
         self._inflight.discard(relpath)
         self._retry_state.pop(relpath, None)
+        self._stranded.discard(relpath)
+        self._unmoved.pop(relpath, None)
 
     async def _move(self, relpath: str, action: MoveAction, reason: str) -> None:
         subdir = (
@@ -210,11 +248,19 @@ class IngestEngine:
             if action is MoveAction.PROCESSED
             else self._root.failed_subdir
         )
+        info = await self._provider.stat(relpath)
         try:
             new_rel = await self._provider.move_to_subdir(relpath, subdir)
-            logger.info("root %s: %s → %s (%s)", self._root.name, relpath, new_rel, reason)
-        finally:
+        except FileBusy:
+            # Keeps its state: _process schedules the next try, which only moves.
+            if info is not None:
+                self._unmoved[relpath] = (action, reason, info.size, info.mtime)
+            raise
+        except BaseException:
             self._release(relpath)
+            raise
+        logger.info("root %s: %s → %s (%s)", self._root.name, relpath, new_rel, reason)
+        self._release(relpath)
         if action is MoveAction.FAILED and self._on_failed is not None:
             await self._on_failed(self._root.name, relpath, reason)
 
@@ -229,6 +275,7 @@ class IngestEngine:
         # "empty" 0-byte read gets a short wait then FAILS if it never gains bytes.
         cap = {
             "retry": self._backend_retry_max,
+            "busy": self._backend_retry_max,
             "empty": self._empty_retry_max,
         }.get(reason, self._max_retries)
 
@@ -245,14 +292,17 @@ class IngestEngine:
                 )
                 await self._move(relpath, MoveAction.FAILED, "empty")
                 return
-            # Give up: leave the file in the inbox + release it (a future event or
-            # the next reconcile will re-try). Notify the operator.
+            # Leave the file in the inbox + release it: a new event or a reconcile
+            # may re-try at once, and we do so ourselves after a long pause.
             self._inflight.discard(relpath)
             logger.warning(
-                "root %s: %s exhausted %d retries (%s); leaving in inbox",
-                self._root.name, relpath, cap, reason,
+                "root %s: %s exhausted %d retries (%s); leaving in inbox, next try in %.0fs",
+                self._root.name, relpath, cap, reason, self._stranded_retry,
             )
-            if self._on_failed is not None:
+            first = relpath not in self._stranded
+            self._stranded.add(relpath)
+            self._later(self._stranded_retry, self._dispatch, relpath)
+            if first and self._on_failed is not None:
                 await self._on_failed(self._root.name, relpath, f"retry_exhausted: {reason}")
             return
 
@@ -262,15 +312,18 @@ class IngestEngine:
         # for years). Clamp the exponent before the (big-int) shift, then the delay.
         delay = min(self._retry_max_delay, self._retry_base * (2 ** min(count - 1, 16)))
 
-        async def _later() -> None:
-            try:
-                await asyncio.sleep(delay)
-                if self._stopped.is_set():
-                    self._release(relpath)
-                    return
-                await self._process(relpath)  # stays inflight across the wait
-            finally:
-                self._retry_tasks.discard(asyncio.current_task())
+        self._later(delay, self._process, relpath)  # stays inflight across the wait
 
-        task = asyncio.create_task(_later())
+    def _later(
+        self, delay: float, step: Callable[[str], Awaitable[None]], relpath: str
+    ) -> None:
+        async def _run() -> None:
+            await asyncio.sleep(delay)
+            if self._stopped.is_set():
+                self._release(relpath)
+                return
+            await step(relpath)
+
+        task = asyncio.create_task(_run())
         self._retry_tasks.add(task)
+        task.add_done_callback(self._retry_tasks.discard)
